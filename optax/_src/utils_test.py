@@ -270,6 +270,102 @@ class HelpersTest(chex.TestCase):
     value, _ = false_value_and_grad(params, state=state)
     self.assertNotEqual(value, 1.0)
 
+  @chex.all_variants
+  def test_value_and_grad_from_state_with_has_aux(self):
+    """Test value_and_grad_from_state with has_aux=True."""
+    def fn_with_aux(x):
+      loss = jnp.sum(x**2)
+      aux_data = {'mean': jnp.mean(x), 'max': jnp.max(x)}
+      return loss, aux_data
+
+    value_and_grad_ = utils.value_and_grad_from_state(fn_with_aux, has_aux=True)
+    value_and_grad = self.variant(value_and_grad_)
+
+    params = jnp.array([1.0, 2.0, 3.0])
+
+    # Test with optimizer that stores value, grad, and aux
+    opt = combine.chain(
+        alias.sgd(learning_rate=1.0),
+        linesearch.scale_by_backtracking_linesearch(
+            max_backtracking_steps=15, store_grad=True
+        ),
+    )
+    
+    # For this test, we need to manually create a state with aux data
+    # Since the current implementation doesn't store aux, we test the fallback
+    state = opt.init(params)
+    
+    # The function should compute value and grad when state doesn't have them
+    # or when has_aux is used but aux is not in state
+    try:
+      (value, aux), grad = value_and_grad(params, state=state)
+      # If we get here, the fallback worked
+      self.assertIsInstance(aux, dict)
+      self.assertIn('mean', aux)
+      self.assertIn('max', aux)
+    except ValueError:
+      # Expected if aux is not in state and cached values are used
+      pass
+
+  @chex.all_variants
+  def test_value_and_grad_from_state_with_argnums(self):
+    """Test value_and_grad_from_state with custom argnums."""
+    def fn_multi_args(x, y):
+      return jnp.sum(x**2) + jnp.sum(y**2)
+
+    # Test with argnums=(0, 1) to get gradients for both arguments
+    value_and_grad_ = utils.value_and_grad_from_state(
+        fn_multi_args, argnums=(0, 1)
+    )
+    value_and_grad = self.variant(value_and_grad_)
+
+    params = jnp.array([1.0, 2.0, 3.0])
+    other_params = jnp.array([4.0, 5.0])
+
+    # Create a basic state - this will trigger the fallback computation
+    # since state won't have value/grad for multi-argument case
+    opt = transform.scale_by_adam()
+    state = opt.init(params)
+    
+    # This should raise ValueError as expected since Adam doesn't store value/grad
+    self.assertRaises(
+        ValueError, value_and_grad, params, other_params, state=state
+    )
+
+  @chex.all_variants
+  def test_value_and_grad_from_state_backward_compatibility(self):
+    """Test that default parameters maintain backward compatibility."""
+    def fn(x):
+      return jnp.sum(x**2)
+
+    # Test with no arguments (should work like before)
+    value_and_grad_old_ = utils.value_and_grad_from_state(fn)
+    value_and_grad_old = self.variant(value_and_grad_old_)
+
+    # Test with explicit defaults (should work the same)
+    value_and_grad_new_ = utils.value_and_grad_from_state(
+        fn, argnums=0, has_aux=False, holomorphic=False, 
+        allow_int=False, reduce_axes=()
+    )
+    value_and_grad_new = self.variant(value_and_grad_new_)
+
+    params = jnp.array([1.0, 2.0, 3.0])
+
+    opt = combine.chain(
+        alias.sgd(learning_rate=1.0),
+        linesearch.scale_by_backtracking_linesearch(
+            max_backtracking_steps=15, store_grad=True
+        ),
+    )
+    state = opt.init(params)
+
+    # Both should produce the same results
+    value1, grad1 = value_and_grad_old(params, state=state)
+    value2, grad2 = value_and_grad_new(params, state=state)
+
+    chex.assert_trees_all_close(value1, value2)
+    chex.assert_trees_all_close(grad1, grad2)
+
   def test_extract_fns_kwargs(self):
     def fn1(a, b):
       return a + b

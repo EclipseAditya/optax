@@ -265,6 +265,11 @@ def _extract_fns_kwargs(
 
 def value_and_grad_from_state(
     value_fn: Callable[..., Union[jax.Array, float]],
+    argnums: Union[int, Sequence[int]] = 0,
+    has_aux: bool = False,
+    holomorphic: bool = False,
+    allow_int: bool = False,
+    reduce_axes: Sequence[str] = (),
 ) -> Callable[..., tuple[Union[float, jax.Array], base.Updates]]:
   r"""Alternative to ``jax.value_and_grad`` that fetches value, grad from state.
 
@@ -276,6 +281,19 @@ def value_and_grad_from_state(
   Args:
     value_fn: function returning a scalar (float or array of dimension 1),
       amenable to differentiation in jax using :func:`jax.value_and_grad`.
+    argnums: Optional, integer or sequence of integers. Specifies which
+      positional argument(s) to differentiate with respect to (default 0).
+    has_aux: Optional, bool. Indicates whether ``value_fn`` returns a pair
+      where the first element is considered the output of the mathematical
+      function to be differentiated and the second element is auxiliary data.
+      Default False.
+    holomorphic: Optional, bool. Indicates whether ``value_fn`` is promised to
+      be holomorphic. Default False.
+    allow_int: Optional, bool. Whether to allow differentiating with respect to
+      integer valued inputs. Default False.
+    reduce_axes: Optional, sequence of axis names. If an axis is listed here,
+      and ``value_fn`` is evaluated on a mapped axis with the same name, then
+      the reduction of the output along that axis will be computed.
 
   Returns:
     A callable akin to :func:`jax.value_and_grad` that fetches value
@@ -323,21 +341,52 @@ def value_and_grad_from_state(
   ):
     value = optax.tree.get(state, 'value')
     grad = optax.tree.get(state, 'grad')
+    
+    # When has_aux=True, check for auxiliary data in state
+    if has_aux:
+      aux = optax.tree.get(state, 'aux')
+    
     if (value is None) or (grad is None):
       raise ValueError(
           'Value or gradient not found in the state. '
           'Make sure that these values are stored in the state by the '
           'optimizer.'
       )
-    value, grad = jax.lax.cond(
+    
+    # Create value_and_grad function with the specified parameters
+    jax_value_and_grad = jax.value_and_grad(
+        value_fn,
+        argnums=argnums,
+        has_aux=has_aux,
+        holomorphic=holomorphic,
+        allow_int=allow_int,
+        reduce_axes=reduce_axes,
+    )
+    
+    def compute_value_and_grad(p, a, kwa):
+      result = jax_value_and_grad(p, *a, **kwa)
+      return result
+    
+    def use_cached_value_and_grad(*_):
+      if has_aux:
+        if aux is None:
+          raise ValueError(
+              'has_aux=True but auxiliary data not found in state. '
+              'Make sure that auxiliary data is stored in the state by the '
+              'optimizer when using has_aux=True.'
+          )
+        return (value, aux), grad
+      return value, grad
+    
+    result = jax.lax.cond(
         (~jnp.isinf(value)) & (~jnp.isnan(value)),
-        lambda *_: (value, grad),
-        lambda p, a, kwa: jax.value_and_grad(value_fn)(p, *a, **kwa),
+        use_cached_value_and_grad,
+        compute_value_and_grad,
         params,
         fn_args,
         fn_kwargs,
     )
-    return value, grad
+    return result
 
   return _value_and_grad
 
